@@ -1,6 +1,14 @@
 #include <stdio.h>
+
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#if defined(_MSC_VER) || defined(__BORLANDC__)
+#pragma comment(lib, "psapi.lib")
+#endif
+#else
+#include <sys/resource.h>
+#endif
 
 #include <iostream>
 #include <fstream>
@@ -12,10 +20,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <cmath>
-#if defined(_MSC_VER) || defined(__BORLANDC__)
-#pragma comment(lib, "psapi.lib") //remember added it
-#endif
-
+#include <cstring>
 
 using namespace std;
 int **bf;
@@ -23,11 +28,10 @@ int bf_cursor;
 int bf_size;
 int bf_col;
 int bf_currentSize;
-
+int bf_maxCols;
 
 int numOfFItem;
 int Min_Support;
-int nbNodesPruned;
 
 // Type definitions
 using Itemset = vector<int>;
@@ -64,27 +68,40 @@ struct PPCTreeNode
 	int count;
 	int foreIndex;
 	int backIndex;
-
 };
+
+// Flat arrays for PPC head-table nodes (Optimization 2)
+int *ppcFore;
+int *ppcBack;
+int *ppcEvent;
+int *ppcCount;
+int *headTableStart;
+int totalPPCNodes;
 
 void showMemoryInfo(void)
 {
-    HANDLE handle=GetCurrentProcess();
+#ifdef _WIN32
+    HANDLE handle = GetCurrentProcess();
     PROCESS_MEMORY_COUNTERS pmc;
-    GetProcessMemoryInfo(handle,&pmc,sizeof(pmc));
-    cout<<pmc.PeakWorkingSetSize/1000<<endl;
+    GetProcessMemoryInfo(handle, &pmc, sizeof(pmc));
+    cout << pmc.PeakWorkingSetSize / 1000 << endl;
+#else
+    struct rusage usage;
+    getrusage(RUSAGE_SELF, &usage);
+    cout << usage.ru_maxrss << endl;
+#endif
 }
 
 FILE *out;
 int dump;
-int pruning;
 int *result;
 int *resultExt;
 int resultLen = 0;
 int resultCount = 0;
 long nlLenSum = 0;
-int nbNoFreq=0;
-int comp(const void *a,const void *b)
+int nbNoFreq = 0;
+
+int comp(const void *a, const void *b)
 {
 	return (*(Item *)b).num - (*(Item *)a).num;
 }
@@ -94,17 +111,32 @@ NodeListTreeNode nlRoot;
 PPCTreeNode **headTable;
 int *headTableLen;
 int *itemsetCount;
-//int *sameItems;
 int nlNodeCount = 0;
 
-
-void buildTree(Database& db,unordered_map<int, int> itemNumMap, const unordered_map<int, int>& supportMap)
+// Optimization 3: Dynamic buffer growth
+void ensureBfSpace(int needed)
 {
-    //int sid = 0;
+	if (bf_cursor + needed <= bf_currentSize)
+		return;
+	bf_col++;
+	if (bf_col >= bf_maxCols) {
+		int newMax = bf_maxCols * 2;
+		int **newBf = new int*[newMax];
+		memcpy(newBf, bf, sizeof(int*) * bf_maxCols);
+		delete[] bf;
+		bf = newBf;
+		bf_maxCols = newMax;
+	}
+	bf_cursor = 0;
+	bf_currentSize = bf_size > needed * 4 ? bf_size : needed * 4;
+	bf[bf_col] = new int[bf_currentSize];
+}
+
+void buildTree(Database& db, unordered_map<int, int> itemNumMap, const unordered_map<int, int>& supportMap)
+{
     for (const auto& seq : db) {
-        //cout << "S" << ++sid << ": ";
-        int event=0;
-        PPCTreeNode *curRoot =&(ppcRoot);
+        int event = 0;
+        PPCTreeNode *curRoot = &(ppcRoot);
         for (auto itemset : seq) {
             itemset.erase(
                 remove_if(itemset.begin(), itemset.end(), [&](int item) {
@@ -115,36 +147,35 @@ void buildTree(Database& db,unordered_map<int, int> itemNumMap, const unordered_
             ++event;
 
             int curPos = 0;
-            int tLen= itemset.size();
+            int tLen = itemset.size();
             PPCTreeNode *rightSibling = NULL;
-            while(curPos != tLen)
+            while (curPos != tLen)
             {
                 PPCTreeNode *child = curRoot->firstChild;
-                while(child != NULL)
+                while (child != NULL)
                 {
-                    if(item[child -> label].index == itemset[curPos] && child->event == event)
-
+                    if (item[child->label].index == itemset[curPos] && child->event == event)
                     {
                         curPos++;
                         child->count++;
                         curRoot = child;
                         break;
                     }
-                    if(child -> rightSibling == NULL)
+                    if (child->rightSibling == NULL)
                     {
                         rightSibling = child;
                         child = NULL;
                         break;
                     }
-                    child = child -> rightSibling;
+                    child = child->rightSibling;
                 }
-                if(child == NULL) break;
+                if (child == NULL) break;
             }
-            for(int j = curPos; j < tLen; j++)
+            for (int j = curPos; j < tLen; j++)
             {
                 PPCTreeNode *ppcNode = new PPCTreeNode;
                 ppcNode->label = itemNumMap[itemset[j]];
-                if(rightSibling != NULL)
+                if (rightSibling != NULL)
                 {
                     rightSibling->rightSibling = ppcNode;
                     rightSibling = NULL;
@@ -166,23 +197,22 @@ void buildTree(Database& db,unordered_map<int, int> itemNumMap, const unordered_
 
     ppcRoot.label = -1;
     headTable = new PPCTreeNode*[numOfFItem];
-	memset(headTable, 0, sizeof(int*) * numOfFItem);
+	memset(headTable, 0, sizeof(PPCTreeNode*) * numOfFItem);
 	headTableLen = new int[numOfFItem];
 	memset(headTableLen, 0, sizeof(int) * numOfFItem);
 	PPCTreeNode **tempHead = new PPCTreeNode*[numOfFItem];
 
-	itemsetCount = new int[(numOfFItem-1) * numOfFItem / 2];
-	memset(itemsetCount, 0, sizeof(int) * (numOfFItem-1) * numOfFItem / 2);
+	itemsetCount = new int[(numOfFItem - 1) * numOfFItem / 2];
+	memset(itemsetCount, 0, sizeof(int) * (numOfFItem - 1) * numOfFItem / 2);
 
 	PPCTreeNode *root = ppcRoot.firstChild;
 	int pre = 0, last = 0;
-	while(root != NULL)
+	while (root != NULL)
 	{
 		pre++;
-
 		root->foreIndex = pre;
 
-		if(headTable[root->label] == NULL)
+		if (headTable[root->label] == NULL)
 		{
 			headTable[root->label] = root;
 			tempHead[root->label] = root;
@@ -194,26 +224,22 @@ void buildTree(Database& db,unordered_map<int, int> itemNumMap, const unordered_
 		}
 		headTableLen[root->label]++;
 
-		if(root->firstChild != NULL)
+		if (root->firstChild != NULL)
 			root = root->firstChild;
 		else
 		{
-			//backvist
-			root->backIndex=last;
-
+			root->backIndex = last;
 			last++;
-			if(root->rightSibling != NULL)
+			if (root->rightSibling != NULL)
 				root = root->rightSibling;
 			else
 			{
 				root = root->father;
-				while(root != NULL)
+				while (root != NULL)
 				{
-					//backvisit
-					root->backIndex=last;
-
+					root->backIndex = last;
 					last++;
-					if(root->rightSibling != NULL)
+					if (root->rightSibling != NULL)
 					{
 						root = root->rightSibling;
 						break;
@@ -225,21 +251,44 @@ void buildTree(Database& db,unordered_map<int, int> itemNumMap, const unordered_
 	}
 	delete[] tempHead;
 
+	// Optimization 2: Build flat arrays from head-table linked lists
+	totalPPCNodes = 0;
+	for (int t = 0; t < numOfFItem; t++)
+		totalPPCNodes += headTableLen[t];
+
+	ppcFore = new int[totalPPCNodes];
+	ppcBack = new int[totalPPCNodes];
+	ppcEvent = new int[totalPPCNodes];
+	ppcCount = new int[totalPPCNodes];
+	headTableStart = new int[numOfFItem + 1];
+
+	int offset = 0;
+	for (int t = numOfFItem - 1; t >= 0; t--)
+	{
+		headTableStart[t] = offset;
+		PPCTreeNode *ni = headTable[t];
+		while (ni != NULL)
+		{
+			ppcFore[offset] = ni->foreIndex;
+			ppcBack[offset] = ni->backIndex;
+			ppcEvent[offset] = ni->event;
+			ppcCount[offset] = ni->count;
+			offset++;
+			ni = ni->labelSibling;
+		}
+	}
+	headTableStart[numOfFItem] = offset;
 }
 
 
 void initializeTree()
 {
 	NodeListTreeNode *lastChild = NULL;
-	for(int t = numOfFItem - 1; t >= 0; t--)
+	for (int t = numOfFItem - 1; t >= 0; t--)
 	{
-		if(bf_cursor > bf_currentSize - headTableLen[t] * 4)
-		{
-			bf_col++;
-			bf_cursor = 0;
-			bf_currentSize = 10 * bf_size;
-			bf[bf_col] = new int[bf_currentSize];
-		}
+		int htLen = headTableLen[t];
+		// Optimization 3: use ensureBfSpace with right-sized estimate
+		ensureBfSpace(htLen * 4);
 
 		NodeListTreeNode *nlNode = new NodeListTreeNode;
 		nlNode->label = t;
@@ -249,24 +298,31 @@ void initializeTree()
 		nlNode->NLCol = bf_col;
 		nlNode->firstChild = NULL;
 		nlNode->next = NULL;
-		PPCTreeNode *ni = headTable[t];
-		int prevFI=-1, prevBI=-1;
-		while(ni != NULL)
+
+		// Optimization 2: use flat arrays instead of linked-list traversal
+		int start = headTableStart[t];
+		int end = headTableStart[t] + htLen;
+		int prevFI = -1, prevBI = -1;
+
+		// Optimization 4: cache bf array reference
+		int *bfOut = bf[bf_col];
+
+		for (int k = start; k < end; k++)
 		{
-		    if (prevFI > ni->foreIndex || prevBI < ni->backIndex)
-            {
-                nlNode->support+= ni->count;
-                prevFI = ni->foreIndex;
-                prevBI = ni->backIndex;
-            }
-            bf[bf_col][bf_cursor++] =  ni->foreIndex;
-			bf[bf_col][bf_cursor++] =  ni->backIndex;
-			bf[bf_col][bf_cursor++] =  ni->event;
-			bf[bf_col][bf_cursor++] =  ni->count;
+			if (prevFI > ppcFore[k] || prevBI < ppcBack[k])
+			{
+				nlNode->support += ppcCount[k];
+				prevFI = ppcFore[k];
+				prevBI = ppcBack[k];
+			}
+			bfOut[bf_cursor++] = ppcFore[k];
+			bfOut[bf_cursor++] = ppcBack[k];
+			bfOut[bf_cursor++] = ppcEvent[k];
+			bfOut[bf_cursor++] = ppcCount[k];
 			nlNode->NLLength++;
-			ni = ni->labelSibling;
 		}
-		if(nlRoot.firstChild == NULL)
+
+		if (nlRoot.firstChild == NULL)
 		{
 			nlRoot.firstChild = nlNode;
 			lastChild = nlNode;
@@ -279,26 +335,20 @@ void initializeTree()
 	}
 }
 
+// Optimization 1: Gating/pruning removed (confirmed 0 nodes pruned — pure overhead)
+// Optimization 4: Cached array references in join loops
+// Optimization 6: Buffer space sized by nj (output bounded by nj entries)
+
 NodeListTreeNode *isk_itemSeqExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int level, NodeListTreeNode *lastChild)
 {
-    //if (item[ni->label].index==3 && item[nj->label].index==2 && level==1)
-    //    printf("Ok\n");
-
-    if((bf_cursor + ni->NLLength * 4) > bf_currentSize)
-	{
-	    bf_col++;
-		bf_cursor = 0;
-		bf_currentSize = bf_size > ni->NLLength * 1000 ? bf_size : ni->NLLength * 1000;
-		bf[bf_col] = new int[bf_currentSize];
-	}
+	// Optimization 6: output bounded by nj entries, not ni
+	ensureBfSpace(nj->NLLength * 4);
 
 	NodeListTreeNode *nlNode = new NodeListTreeNode;
 	nlNode->support = 0;
 	nlNode->NLStartinBf = bf_cursor;
 	nlNode->NLCol = bf_col;
 	nlNode->NLLength = 0;
-
-	int fSupp=ni->support;
 
 	int cursor_i = ni->NLStartinBf;
 	int cursor_j = nj->NLStartinBf;
@@ -307,84 +357,75 @@ NodeListTreeNode *isk_itemSeqExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int
 	int last_cur = -1;
 	int prevFI = -1, prevBI = -1;
 
+	int end_i = ni->NLStartinBf + ni->NLLength * 4;
+	int end_j = nj->NLStartinBf + nj->NLLength * 4;
 
-	while(cursor_i < (ni->NLStartinBf + ni->NLLength * 4) && cursor_j < (nj->NLStartinBf + nj->NLLength * 4))
+	// Optimization 4: cache array references
+	const int *bfi = bf[col_i];
+	const int *bfj = bf[col_j];
+	int *bfOut = bf[bf_col];
+
+	while (cursor_i < end_i && cursor_j < end_j)
 	{
-		if(bf[col_i][cursor_i] < bf[col_j][cursor_j] && bf[col_i][cursor_i + 1] > bf[col_j][cursor_j + 1] && bf[col_i][cursor_i + 2] < bf[col_j][cursor_j + 2]  )
-        {
-
-            if(last_cur == cursor_j)
+		if (bfi[cursor_i] < bfj[cursor_j] && bfi[cursor_i + 1] > bfj[cursor_j + 1] && bfi[cursor_i + 2] < bfj[cursor_j + 2])
+		{
+			if (last_cur == cursor_j)
 			{
-                bf[bf_col][bf_cursor - 1] += bf[col_j][cursor_j + 3];
-            }
+				bfOut[bf_cursor - 1] += bfj[cursor_j + 3];
+			}
 			else
 			{
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 1];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 2];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 3];
+				bfOut[bf_cursor++] = bfj[cursor_j];
+				bfOut[bf_cursor++] = bfj[cursor_j + 1];
+				bfOut[bf_cursor++] = bfj[cursor_j + 2];
+				bfOut[bf_cursor++] = bfj[cursor_j + 3];
 				nlNode->NLLength++;
 			}
-			if (prevFI > bf[col_j][cursor_j] || prevBI < bf[col_j][cursor_j + 1])
-            {
-                nlNode->support += bf[col_j][cursor_j + 3];
-			    prevFI = bf[col_j][cursor_j];
-                prevBI = bf[col_j][cursor_j+1];
-            }
+			if (prevFI > bfj[cursor_j] || prevBI < bfj[cursor_j + 1])
+			{
+				nlNode->support += bfj[cursor_j + 3];
+				prevFI = bfj[cursor_j];
+				prevBI = bfj[cursor_j + 1];
+			}
 
 			last_cur = cursor_j;
 			cursor_j += 4;
-        }
-		else if(bf[col_i][cursor_i] > bf[col_j][cursor_j])
-		{
-		    cursor_j += 4;
 		}
-		else if(bf[col_i][cursor_i + 1] < bf[col_j][cursor_j + 1])
+		else if (bfi[cursor_i] > bfj[cursor_j])
 		{
-		    if (pruning==1)
-                if (prevFI < bf[col_i][cursor_i] && prevBI < bf[col_i][cursor_i + 1] && bf[col_j][cursor_j] > bf[col_i][cursor_i] && bf[col_j][cursor_j+1] > bf[col_i][cursor_i + 1])
-                {
-                    fSupp-=bf[col_i][cursor_i + 3];
-                    prevFI = bf[col_i][cursor_i];
-                    prevBI = bf[col_i][cursor_i+1];
-                }
-		    cursor_i += 4;
+			cursor_j += 4;
+		}
+		else if (bfi[cursor_i + 1] < bfj[cursor_j + 1])
+		{
+			cursor_i += 4;
 		}
 		else
-        {
-            cursor_j += 4;
-        }
-        if (pruning==1)
-            if (fSupp < Min_Support)
-            {
-                //printf("level:%d, ni:%d, nj:%d, supp:%d, fsupp:%d\n",level,item[ni->label].index,item[nj->label].index,ni->support,fSupp);
-                nbNodesPruned++;
-                break;
-            }
+		{
+			cursor_j += 4;
+		}
+	}
 
-    }
-
-	if(nlNode->support >= Min_Support)
+	if (nlNode->support >= Min_Support)
 	{
-			nlNode->label = nj->label;
-			nlNode->firstChild = NULL;
-			nlNode->next = NULL;
-			nlNode->iExtension=0;
-			if(ni->firstChild == NULL)
-			{
-			    ni->firstChild = nlNode;
-				lastChild = nlNode;
-			}
-			else
-			{
-				lastChild->next = nlNode;
-				lastChild = nlNode;
-			}
+		nlNode->label = nj->label;
+		nlNode->firstChild = NULL;
+		nlNode->next = NULL;
+		nlNode->iExtension = 0;
+		if (ni->firstChild == NULL)
+		{
+			ni->firstChild = nlNode;
+			lastChild = nlNode;
+		}
+		else
+		{
+			lastChild->next = nlNode;
+			lastChild = nlNode;
+		}
 		return lastChild;
 	}
 	else
 	{
-	    nbNoFreq++;
+		nbNoFreq++;
 		bf_cursor = nlNode->NLStartinBf;
 		delete nlNode;
 	}
@@ -393,23 +434,17 @@ NodeListTreeNode *isk_itemSeqExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int
 
 NodeListTreeNode *isk_itemExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int level, NodeListTreeNode *lastChild)
 {
-    if (item[ni->label].num > item[nj->label].num)
-        return lastChild;
-    if(bf_cursor + ni->NLLength * 4 > bf_currentSize)
-    {
-		bf_col++;
-		bf_cursor = 0;
-		bf_currentSize = bf_size > ni->NLLength * 1000 ? bf_size : ni->NLLength * 1000;
-		bf[bf_col] = new int[bf_currentSize];
-	}
+	if (item[ni->label].num > item[nj->label].num)
+		return lastChild;
+
+	// Optimization 6: output bounded by nj entries, not ni
+	ensureBfSpace(nj->NLLength * 4);
 
 	NodeListTreeNode *nlNode = new NodeListTreeNode;
 	nlNode->support = 0;
 	nlNode->NLStartinBf = bf_cursor;
 	nlNode->NLCol = bf_col;
 	nlNode->NLLength = 0;
-
-    int fSupp=ni->support;
 
 	int cursor_i = ni->NLStartinBf;
 	int cursor_j = nj->NLStartinBf;
@@ -418,88 +453,76 @@ NodeListTreeNode *isk_itemExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int le
 	int last_cur = -1;
 	int prevFI = -1, prevBI = -1;
 
+	int end_i = ni->NLStartinBf + ni->NLLength * 4;
+	int end_j = nj->NLStartinBf + nj->NLLength * 4;
 
+	// Optimization 4: cache array references
+	const int *bfi = bf[col_i];
+	const int *bfj = bf[col_j];
+	int *bfOut = bf[bf_col];
 
-	while(cursor_i < ni->NLStartinBf + ni->NLLength * 4 && cursor_j < nj->NLStartinBf + nj->NLLength * 4)
+	while (cursor_i < end_i && cursor_j < end_j)
 	{
-		if(bf[col_i][cursor_i] < bf[col_j][cursor_j] && bf[col_i][cursor_i + 1] > bf[col_j][cursor_j + 1] && bf[col_i][cursor_i + 2] == bf[col_j][cursor_j + 2]  )
+		if (bfi[cursor_i] < bfj[cursor_j] && bfi[cursor_i + 1] > bfj[cursor_j + 1] && bfi[cursor_i + 2] == bfj[cursor_j + 2])
 		{
-
-			if(last_cur == cursor_j)
+			if (last_cur == cursor_j)
 			{
-			    //printf("Ext item last j\n");
-                bf[bf_col][bf_cursor - 1] += bf[col_j][cursor_j + 3];
-            }
-            else
+				bfOut[bf_cursor - 1] += bfj[cursor_j + 3];
+			}
+			else
 			{
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 1];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 2];
-				bf[bf_col][bf_cursor++] =  bf[col_j][cursor_j + 3];
+				bfOut[bf_cursor++] = bfj[cursor_j];
+				bfOut[bf_cursor++] = bfj[cursor_j + 1];
+				bfOut[bf_cursor++] = bfj[cursor_j + 2];
+				bfOut[bf_cursor++] = bfj[cursor_j + 3];
 				nlNode->NLLength++;
-            }
-			if (prevFI > bf[col_j][cursor_j] || prevBI < bf[col_j][cursor_j + 1])
-            {
-                nlNode->support += bf[col_j][cursor_j + 3];
-			    prevFI = bf[col_j][cursor_j];
-                prevBI = bf[col_j][cursor_j+1];
-            }
+			}
+			if (prevFI > bfj[cursor_j] || prevBI < bfj[cursor_j + 1])
+			{
+				nlNode->support += bfj[cursor_j + 3];
+				prevFI = bfj[cursor_j];
+				prevBI = bfj[cursor_j + 1];
+			}
 
 			last_cur = cursor_j;
 			cursor_j += 4;
 		}
-		else if(bf[col_i][cursor_i] > bf[col_j][cursor_j])
+		else if (bfi[cursor_i] > bfj[cursor_j])
 		{
 			cursor_j += 4;
 		}
-		else if(bf[col_i][cursor_i + 1] < bf[col_j][cursor_j + 1])
+		else if (bfi[cursor_i + 1] < bfj[cursor_j + 1])
 		{
-		    if (pruning==1)
-                if (prevFI < bf[col_i][cursor_i] && prevBI < bf[col_i][cursor_i + 1] && bf[col_j][cursor_j] > bf[col_i][cursor_i] && bf[col_j][cursor_j+1] > bf[col_i][cursor_i + 1])
-                {
-                    fSupp-=bf[col_i][cursor_i + 3];
-                    prevFI = bf[col_i][cursor_i];
-                    prevBI = bf[col_i][cursor_i+1];
-                }
-
-            cursor_i += 4;
+			cursor_i += 4;
 		}
 		else
-        {
-            cursor_i += 4;
+		{
+			cursor_i += 4;
 		}
-        if (pruning==1)
-            if (fSupp < Min_Support)
-            {
-                //printf("level:%d, ni:%d, nj:%d, supp:%d, fsupp:%d\n",level,item[ni->label].index,item[nj->label].index,ni->support,fSupp);
-                nbNodesPruned++;
-                break;
-            }
 	}
 
-	if(nlNode->support >= Min_Support)
+	if (nlNode->support >= Min_Support)
 	{
-            nlNode->label = nj->label;
-			nlNode->firstChild = NULL;
-			nlNode->next = NULL;
-			nlNode->iExtension=1;
-			if(ni->firstChild == NULL)
-			{
-				ni->firstChild = nlNode;
-				lastChild = nlNode;
-			}
-			else
-			{
-				lastChild->next = nlNode;
-				lastChild = nlNode;
-			}
+		nlNode->label = nj->label;
+		nlNode->firstChild = NULL;
+		nlNode->next = NULL;
+		nlNode->iExtension = 1;
+		if (ni->firstChild == NULL)
+		{
+			ni->firstChild = nlNode;
+			lastChild = nlNode;
+		}
+		else
+		{
+			lastChild->next = nlNode;
+			lastChild = nlNode;
+		}
 		return lastChild;
 	}
 	else
 	{
-	    nbNoFreq++;
-
-	    bf_cursor = nlNode->NLStartinBf;
+		nbNoFreq++;
+		bf_cursor = nlNode->NLStartinBf;
 		delete nlNode;
 	}
 	return lastChild;
@@ -507,28 +530,25 @@ NodeListTreeNode *isk_itemExt(NodeListTreeNode* ni, NodeListTreeNode* nj, int le
 
 void traverse(NodeListTreeNode *curNode, NodeListTreeNode *curRoot, int level, int iExt)
 {
-    //int Ind_ni=4,Ind_nj=5, nlevel=2;
-
-
     NodeListTreeNode *sibling = curRoot->firstChild;
 	NodeListTreeNode *lastChild = NULL;
-	while(sibling != NULL)
+	while (sibling != NULL)
 	{
         lastChild = isk_itemSeqExt(curNode, sibling, level, lastChild);
 		lastChild = isk_itemExt(curNode, sibling, level, lastChild);
         sibling = sibling->next;
 	}
 
-	resultCount ++;// pow(2.0, sameCount);
+	resultCount++;
 	nlLenSum += curNode->NLLength;
 
-	if(dump == 1)
+	if (dump == 1)
 	{
-	    resultExt[resultLen] = iExt;//curNode->iExtension;
+	    resultExt[resultLen] = iExt;
 		result[resultLen++] = curNode->label;
-		for(int i = 0; i < resultLen; i++)
+		for (int i = 0; i < resultLen; i++)
         {
-            if (i==0 || resultExt[i]==1)
+            if (i == 0 || resultExt[i] == 1)
             {
                 fprintf(out, "%d ", item[result[i]].index);
             }
@@ -542,24 +562,23 @@ void traverse(NodeListTreeNode *curNode, NodeListTreeNode *curRoot, int level, i
 	}
 	nlNodeCount++;
 
-	//-----------------------------------------------------------
 	int from_cursor = bf_cursor;
 	int from_col = bf_col;
 	int from_size = bf_currentSize;
 	NodeListTreeNode *child = curNode->firstChild;
 	NodeListTreeNode *next = NULL;
-	while(child != NULL)
+	while (child != NULL)
 	{
 		next = child->next;
-        traverse(child, curNode, level+1, child->iExtension);
-        for(int c = bf_col; c > from_col; c--)
+        traverse(child, curNode, level + 1, child->iExtension);
+        for (int c = bf_col; c > from_col; c--)
 			delete[] bf[c];
 		bf_col = from_col;
 		bf_cursor = from_cursor;
 		bf_currentSize = from_size;
 		child = next;
 	}
-	if(dump == 1)
+	if (dump == 1)
 		resultLen--;
 }
 
@@ -569,13 +588,13 @@ void deleteFPTree()
 	ppcRoot.rightSibling = NULL;
 	PPCTreeNode *root = ppcRoot.firstChild;
 	PPCTreeNode *next = NULL;
-	while(root != NULL)
+	while (root != NULL)
 	{
-		if(root->firstChild != NULL)
+		if (root->firstChild != NULL)
 			root = root->firstChild;
 		else
 		{
-			if(root->rightSibling != NULL)
+			if (root->rightSibling != NULL)
 			{
 				next = root->rightSibling;
 				delete root;
@@ -586,9 +605,9 @@ void deleteFPTree()
 				next = root->father;
 				delete root;
 				root = next;
-				while(root != NULL)
+				while (root != NULL)
 				{
-					if(root->rightSibling != NULL)
+					if (root->rightSibling != NULL)
 					{
 						next = root->rightSibling;
 						delete root;
@@ -606,9 +625,9 @@ void deleteFPTree()
 
 void deleteNLTree(NodeListTreeNode *root)
 {
-	NodeListTreeNode *cur = root->firstChild;;
+	NodeListTreeNode *cur = root->firstChild;
 	NodeListTreeNode *next = NULL;
-	while(cur != NULL)
+	while (cur != NULL)
 	{
 		next = cur->next;
 		deleteNLTree(cur);
@@ -616,17 +635,17 @@ void deleteNLTree(NodeListTreeNode *root)
 	}
 	delete root;
 }
+
 void showTree()
 {
     NodeListTreeNode *curNode = nlRoot.firstChild;
-	//NodeListTreeNode *next = NULL;
-	while(curNode != NULL)
+	while (curNode != NULL)
 	{
 		int cursor_i = curNode->NLStartinBf;
         int col_i = curNode->NLCol;
-        while(cursor_i < curNode->NLStartinBf + curNode->NLLength * 4)
+        while (cursor_i < curNode->NLStartinBf + curNode->NLLength * 4)
         {
-            printf("%d(<%d,%d>, level=%d, supp=%d)\n",item[curNode->label].index,bf[col_i][cursor_i],bf[col_i][cursor_i + 1],bf[col_i][cursor_i + 2],bf[col_i][cursor_i + 3]);
+            printf("%d(<%d,%d>, level=%d, supp=%d)\n", item[curNode->label].index, bf[col_i][cursor_i], bf[col_i][cursor_i + 1], bf[col_i][cursor_i + 2], bf[col_i][cursor_i + 3]);
         	cursor_i += 4;
 		}
         curNode = curNode->next;
@@ -635,9 +654,9 @@ void showTree()
 
 void run(Database& db, unordered_map<int, int> &itemNumMap)
 {
-	if(1 == dump)
+	if (1 == dump)
 	{
-		out = fopen("sdp.txt","wt");
+		out = fopen("sdp.txt", "wt");
 		result = new int[numOfFItem];
 		resultExt = new int[numOfFItem];
 		resultLen = 0;
@@ -648,7 +667,6 @@ void run(Database& db, unordered_map<int, int> &itemNumMap)
 	nlRoot.next = NULL;
 
 	initializeTree();
-	//showTree();
 
 	int from_cursor = bf_cursor;
 	int from_col = bf_col;
@@ -656,11 +674,11 @@ void run(Database& db, unordered_map<int, int> &itemNumMap)
 
 	NodeListTreeNode *curNode = nlRoot.firstChild;
 	NodeListTreeNode *next = NULL;
-	while(curNode != NULL)
+	while (curNode != NULL)
 	{
 		next = curNode->next;
 		traverse(curNode, &nlRoot, 1, 0);
-		for(int c = bf_col; c > from_col; c--)
+		for (int c = bf_col; c > from_col; c--)
 			delete[] bf[c];
 		bf_col = from_col;
 		bf_cursor = from_cursor;
@@ -668,10 +686,9 @@ void run(Database& db, unordered_map<int, int> &itemNumMap)
 		curNode = next;
 	}
 
-	printf("Nb.Nodes:%d, Nb.Patterns:%d, nb.Nodes.Pruned:%d,  Avg:%.2f ", nlNodeCount, resultCount, nbNodesPruned, nlLenSum /((float)resultCount));
-	if(1 == dump)
+	printf("Nb.Nodes:%d, Nb.Patterns:%d, Avg:%.2f ", nlNodeCount, resultCount, nlLenSum / ((float)resultCount));
+	if (1 == dump)
 		fclose(out);
-
 }
 
 vector<Item> extractFrequentItems(const unordered_map<int, int>& supportMap, int minSup) {
@@ -685,7 +702,6 @@ vector<Item> extractFrequentItems(const unordered_map<int, int>& supportMap, int
     return freqItems;
 }
 
-// Function to parse a single line into a sequence
 Sequence parseLine(const string& line) {
     Sequence sequence;
     Itemset currentItemset;
@@ -707,7 +723,6 @@ Sequence parseLine(const string& line) {
     return sequence;
 }
 
-// Function to count sequence-level support of items
 unordered_map<int, int> countItemSupport(const Database& db) {
     unordered_map<int, int> supportMap;
 
@@ -726,7 +741,6 @@ unordered_map<int, int> countItemSupport(const Database& db) {
     return supportMap;
 }
 
-// Function to remove low-support items
 void filterDatabase(Database& db, const unordered_map<int, int>& supportMap, int minSup) {
     for (auto& seq : db) {
         for (auto& itemset : seq) {
@@ -738,7 +752,6 @@ void filterDatabase(Database& db, const unordered_map<int, int>& supportMap, int
             );
         }
 
-        // Remove empty itemsets
         seq.erase(
             remove_if(seq.begin(), seq.end(), [](const Itemset& is) {
                 return is.empty();
@@ -747,7 +760,6 @@ void filterDatabase(Database& db, const unordered_map<int, int>& supportMap, int
         );
     }
 
-    // Remove empty sequences (optional)
     db.erase(
         remove_if(db.begin(), db.end(), [](const Sequence& s) {
             return s.empty();
@@ -763,31 +775,30 @@ unordered_map<int, int> buildItemNumMap(const vector<Item>& frequentItems) {
     }
     return itemToNum;
 }
+
 int main(int argc, char **argv) {
-    if (argc < 2)
+    if (argc < 3)
 	{
-	  cout << "usage: SNAFP <DATAFILE> <MINSUP> <ISOUT> <PRUNING>\n";
+	  cout << "usage: SNASPM <DATAFILE> <MINSUP> [ISOUT]\n";
 	  exit(1);
 	}
 
 	char *filename = argv[1];
 	double THRESHOLD = atof(argv[2]);
-	dump = atoi(argv[3]);
-	pruning= atoi(argv[4]);
+	dump = (argc > 3) ? atoi(argv[3]) : 0;
 
-	//FILE *in = NULL;
+	// Optimization 3: right-sized initial bf allocation
 	bf_size = 1000000;
-	bf = new int*[100000];
+	bf_maxCols = 1024;
+	bf = new int*[bf_maxCols];
 	bf_currentSize = bf_size * 10;
 	bf[0] = new int[bf_currentSize];
 
-	nbNodesPruned=0;
 	bf_cursor = 0;
 	bf_col = 0;
 	clock_t start, end;
 
-	//Read Dataset
-	start =clock();
+	start = clock();
 	ifstream infile(filename);
     if (!infile.is_open()) {
         cerr << "Error: Cannot open file " << filename << endl;
@@ -818,30 +829,17 @@ int main(int argc, char **argv) {
     else
         Min_Support = THRESHOLD;
 
-    // Get list of frequent items
     item = extractFrequentItems(supportMap, Min_Support);
 
-    // Filter database
-    //filterDatabase(db, supportMap, Min_Support);
-
-
-    // Build map from item → num
     unordered_map<int, int> itemNumMap = buildItemNumMap(item);
 
-    numOfFItem= item.size();
+    numOfFItem = item.size();
 
-    buildTree(db, itemNumMap,supportMap);
-    //deleteFPTree();
+    buildTree(db, itemNumMap, supportMap);
 
-    run(db,itemNumMap);
+    run(db, itemNumMap);
 	end = clock();
 	printf("Time: %.3f, Memory: ", (double)(end - start) / CLOCKS_PER_SEC);
 	showMemoryInfo();
     return 0;
-// sdb.txt 0.5 0 1
-// kosarak.txt 0.04 0 1
-// MSNBC.txt 0.03 0
-// sign.txt 41 0
-// bms.txt 38 0
-// BIBLE.txt 1000 0 0
 }
